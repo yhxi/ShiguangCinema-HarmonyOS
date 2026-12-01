@@ -75,6 +75,42 @@ test('search queries initial server sources once and retries only failures', asy
   assert.equal(JSON.stringify(calls), JSON.stringify([['server'], ['direct-fail']]));
 });
 
+test('submitting a changed keyword replaces the active search without repeating the same query', async () => {
+  const src = fs.readFileSync('entry/src/main/ets/pages/Search.ets', 'utf8');
+  const methods = src.slice(src.indexOf('  private canSearch('), src.indexOf('  private finishSearch('));
+  const requests = load(fs.readFileSync('entry/src/main/ets/api/DirectCms.ets', 'utf8'));
+  const { SearchHarness } = load(`const { SearchRequests } = require('./DirectCms'); export class SearchHarness { ${methods} }`,
+    () => requests);
+  const h = new SearchHarness();
+  const oldRequests = { cancel() { this.cancelled = true; } };
+  const calls = [];
+  let finish;
+  Object.assign(h, {
+    keyword: ' first ', searchedKeyword: 'first', searching: true, searchGeneration: 1,
+    searchRequests: oldRequests, session: { api: {} }, prefs: null, setGroups: () => {},
+    runSearch: (keyword, generation) => {
+      calls.push([keyword, generation]);
+      return new Promise(resolve => {
+        finish = () => { h.freshResults.push({ name: keyword }); resolve(); };
+      });
+    },
+    finishSearch: () => { h.searching = false; }
+  });
+  await h.doSearch();
+  assert.equal(oldRequests.cancelled, undefined);
+  assert.equal(h.canSearch(), false);
+  h.keyword = 'second';
+  assert.equal(h.canSearch(), true);
+  const pending = h.doSearch();
+  assert.equal(oldRequests.cancelled, true);
+  assert.equal(h.canSearch(), false);
+  await h.doSearch();
+  assert.deepEqual(calls, [['second', 2]]);
+  finish();
+  await pending;
+  assert.equal(h.canSearch(), true);
+});
+
 test('saved empty source list remains distinguishable from uninitialized sources', async () => {
   const json = load(fs.readFileSync('entry/src/main/ets/api/JsonUtil.ets', 'utf8'));
   const { Prefs } = load(fs.readFileSync('entry/src/main/ets/store/Prefs.ets', 'utf8'), name => name.includes('JsonUtil') ? json : {});
@@ -121,6 +157,19 @@ test('search cache omits disabled sources and can discard stale empty results', 
   s.sources = []; assert.equal(s.cachedSearch('film').length, 0);
   s.forgetSearch('film'); s.sources = [{url:'a', enabled:true}];
   assert.equal(s.cachedSearch('film').length, 0);
+});
+
+test('source switching reuses exact-title entries from earlier keyword searches for the current server', () => {
+  const { Session } = load(fs.readFileSync('entry/src/main/ets/store/Session.ets', 'utf8'), () => ({ DirectCms: class {} }));
+  const session = new Session();
+  session.sources = [{ url: 'a', enabled: true }, { url: 'b', enabled: true }, { url: 'c', enabled: false }];
+  const item = (sourceUrl, vodId, name = 'Example') => ({ sourceUrl, vodId, name });
+  session.serverUrl = 'other';
+  session.rememberSearch('Ex', [item('a', 'other-server')]);
+  session.serverUrl = 'current';
+  session.rememberSearch('Example', [item('a', 'preferred')]);
+  session.rememberSearch('Ex', [item('a', 'preferred'), item('b', 'new'), item('c', 'disabled'), item('b', 'remake', 'Example 2')]);
+  assert.deepEqual(Array.from(session.cachedTitleCandidates(' Example '), entry => entry.vodId), ['preferred', 'new']);
 });
 
 test('exhausted child quota blocks resume before invoking the player', () => {
@@ -287,10 +336,11 @@ test('switching source at 10:00 skips missing episodes and seeks before playing'
   player.openSourceSwitch();
   assert.equal(player.recoveryPositionMs, 600000);
   assert.deepEqual(calls, ['lookup']);
+  const original = { index: 2, episodes: player.episodes, labels: player.episodeLabels, cover: '', checkedCandidates: new Set() };
   await player.trySourceCandidates([
     { name: 'Example', sourceUrl: 'short', vodId: 'short' },
     { name: 'Example', sourceUrl: 'backup', vodId: 'backup' }
-  ], 1);
+  ], original, 1, { cancel() {} });
   assert.equal(player.sourceUrl, 'backup');
   assert.equal(player.episodeIndex, 3);
   assert.equal(player.episodes[player.episodeIndex], 'b3');
@@ -659,6 +709,53 @@ test('source lookup and failed candidates share one deadline and restore the ori
   await lookup;
   assert.equal(player.sourceLookup, null);
   assert.equal(setupCount, 1);
+});
+
+test('a stale cached title ID still permits a fresh ID and failed playback reuses the search results', async () => {
+  const src = fs.readFileSync('entry/src/main/ets/pages/Player.ets', 'utf8');
+  const methods = src.slice(src.indexOf('  private async switchToNextSource('), src.indexOf('  private replacementFailureMessage('));
+  const js = ts.transpileModule(`export class Harness { ${methods} }`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const { matchEpisodeIndex } = load(fs.readFileSync('entry/src/main/ets/common/EpisodeMatch.ets', 'utf8'));
+  const context = { exports: {}, matchEpisodeIndex, SearchRequests: class { cancel() { this.cancelled = true; } },
+    setTimeout: () => 1, clearTimeout: () => {} };
+  vm.runInNewContext(js, context);
+  const h = new context.exports.Harness();
+  const sources = ['primary', 'a', 'b'].map(url => ({ url, enabled: true }));
+  const candidate = (sourceUrl, vodId) => ({ name: 'Example', sourceUrl, vodId });
+  const cached = candidate('a', 'stale');
+  const calls = [];
+  Object.assign(h, {
+    title: 'Example', sourceUrl: 'primary', episodes: ['a1', 'a2'], episodeLabels: ['第1集', '第2集'],
+    episodeIndex: 1, sourceLookup: null, sourceSwitch: null, playerGeneration: 1,
+    recoveryPositionMs: 600000, durMs: 1200000, replacementFailure: '', triedSourceUrls: new Set(['primary']),
+    keepRecoveryPosition: () => {}, writeProgress: () => {}, episodeSource: { setItems: () => {} },
+    setupPlayer: () => { h.playerGeneration++; },
+    session: {
+      sources, enabledSources: () => sources, cachedTitleCandidates: () => [cached],
+      directCms: { shouldTryDirect: () => false },
+      api: {
+        search: async (_, selected) => {
+          calls.push('search', ...Array.from(selected, source => source.url));
+          return { items: [cached, candidate('a', 'fresh'), candidate('b', 'backup')], failures: 0 };
+        },
+        detail: async id => {
+          calls.push(id);
+          if (id === 'stale') throw new Error('removed');
+          return { episodes: ['video2'], episodeLabels: ['EP02'], info: { cover: '' } };
+        }
+      }
+    }
+  });
+  await h.switchToNextSource(true);
+  assert.equal(h.vodId, 'fresh');
+  assert.equal(h.episodeIndex, 0);
+  assert.equal(h.replacementResumeMs, 600000);
+  await h.switchToNextSource();
+  assert.equal(h.vodId, 'backup');
+  assert.equal(h.replacementResumeMs, 600000);
+  assert.deepEqual(calls, ['stale', 'search', 'a', 'b', 'fresh', 'backup']);
 });
 
 test('HAP updater reuses verified files and removes old or partial packages after a verified download', async () => {

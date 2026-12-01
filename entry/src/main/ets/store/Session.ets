@@ -8,6 +8,7 @@ import { DirectCms } from '../api/DirectCms';
 import { AppStatus, SourceConfig, SearchItem, builtInSources } from '../api/Models';
 
 interface SearchCacheEntry {
+  serverUrl: string;
   items: SearchItem[];
   at: number;
 }
@@ -44,7 +45,7 @@ export class Session {
     }
     const key = this.searchCacheKey(keyword);
     this.searchCache.delete(key);
-    this.searchCache.set(key, { items: items.slice(), at: Date.now() });
+    this.searchCache.set(key, { serverUrl: this.serverUrl, items: items.slice(), at: Date.now() });
     if (this.searchCache.size > SEARCH_CACHE_MAX) {
       let oldestKey = '';
       let oldestAt = Number.MAX_SAFE_INTEGER;
@@ -69,6 +70,30 @@ export class Session {
     if (entry === undefined) { return []; }
     const enabled = new Set<string>(this.enabledSources().map((src: SourceConfig) => src.url));
     return entry.items.filter((item: SearchItem) => enabled.has(item.sourceUrl));
+  }
+
+  /** 换源也能复用从短关键词搜到的同名条目，优先沿用按完整片名查到的结果。 */
+  cachedTitleCandidates(title: string): SearchItem[] {
+    const name = title.trim();
+    const exact = this.searchCache.get(this.searchCacheKey(name));
+    const recent = Array.from(this.searchCache.values()).reverse();
+    const enabled = new Set<string>(this.enabledSources().map((src: SourceConfig) => src.url));
+    const seen = new Set<string>();
+    const matches: SearchItem[] = [];
+    const collect = (entry: SearchCacheEntry): void => {
+      for (const item of entry.items) {
+        if (item.name !== name || !enabled.has(item.sourceUrl)) { continue; }
+        const key = JSON.stringify([item.sourceUrl, item.vodId]);
+        if (seen.has(key)) { continue; }
+        seen.add(key);
+        matches.push(item);
+      }
+    };
+    if (exact !== undefined) { collect(exact); }
+    for (const entry of recent) {
+      if (entry !== exact && entry.serverUrl === this.serverUrl) { collect(entry); }
+    }
+    return matches;
   }
 
   invalidateConnection(): void { this.connectionGeneration++; }

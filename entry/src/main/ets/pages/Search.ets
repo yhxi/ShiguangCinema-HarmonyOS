@@ -98,6 +98,8 @@ class SearchGroupSource implements IDataSource {
 struct SearchPage {
   @State keyword: string = '';
   @State searching: boolean = false;
+  /** 正在查询或已显示结果的关键词 */
+  @State searchedKeyword: string = '';
   @State failedSources: SourceConfig[] = [];
   @State failedCount: number = 0;
   @State retryBatch: boolean = false;
@@ -125,8 +127,6 @@ struct SearchPage {
   private searchRequests: SearchRequests = new SearchRequests();
   private freshResults: SearchItem[] = [];
   private refreshFailed: boolean = false;
-  /** 已经搜过的关键词：输入框内容与它不同才给联想，避免结果页被联想条顶掉 */
-  private searchedKeyword: string = '';
   private pool: PoolEntry[] = [];
   private health: Map<string, HealthRecord> = new Map();
 
@@ -335,12 +335,14 @@ struct SearchPage {
     this.suggestions = out;
   }
 
-  private async doSearch(keepExisting: boolean = false): Promise<void> {
+  private canSearch(): boolean {
     const kw = this.keyword.trim();
-    const api = this.session.api;
-    if (kw === '' || api === null) {
-      return;
-    }
+    return kw !== '' && (!this.searching || kw !== this.searchedKeyword);
+  }
+
+  private async doSearch(keepExisting: boolean = false): Promise<void> {
+    if (!this.canSearch() || this.session.api === null) { return; }
+    const kw = this.keyword.trim();
     this.searchRequests.cancel();
     this.searchRequests = new SearchRequests();
     const generation = ++this.searchGeneration;
@@ -837,7 +839,7 @@ struct SearchPage {
           Button('搜索')
             .fontSize(15).height(46).borderRadius(14)
             .backgroundColor(Theme.ACCENT).fontColor(Theme.ON_ACCENT)
-            .enabled(!this.searching && this.keyword.trim() !== '')
+            .enabled(this.canSearch())
             .onClick(() => { this.doSearch(); })
         }
         .width('100%').padding({ left: 16, right: 16, bottom: 8 })

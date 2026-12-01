@@ -41,6 +41,8 @@ interface SourceSwitchSnapshot {
   usePlainUrl: boolean;
   paused: boolean;
   manual: boolean;
+  checkedCandidates: Set<string>;
+  searchResults: SearchItem[] | null;
 }
 
 /** 字节/秒 → 人类可读 */
@@ -825,7 +827,8 @@ struct Player {
       const original: SourceSwitchSnapshot = {
         sourceUrl: this.sourceUrl, vodId: this.vodId, episodes: this.episodes, labels: this.episodeLabels,
         index: this.episodeIndex, cover: this.cover, position: this.recoveryPositionMs, duration: this.durMs,
-        usePlainUrl: this.usePlainUrl, paused: this.isPaused, manual: manual
+        usePlainUrl: this.usePlainUrl, paused: this.isPaused, manual: manual,
+        checkedCandidates: new Set<string>(), searchResults: null
       };
       this.sourceSwitch = original;
       if (original.position > 0 && original.duration > 0) {
@@ -859,9 +862,12 @@ struct Player {
   }
 
   private async findReplacementSource(requests: SearchRequests): Promise<void> {
+    const original = this.sourceSwitch;
+    if (original === null) { return; }
     const generation = this.playerGeneration;
     const api = this.session.api;
-    if (api === null || this.title.trim() === '') {
+    const title = this.title.trim();
+    if (api === null || title === '') {
       this.finishHealFail('没有可用的服务端');
       return;
     }
@@ -870,37 +876,41 @@ struct Player {
       this.finishHealFail(this.replacementFailureMessage('没有其他可尝试的片源'));
       return;
     }
-    const cached = this.session.cachedSearch(this.title.trim());
-    if (await this.trySourceCandidates(cached, generation, requests)) { return; }
-    if (this.disposed || requests?.cancelled || generation !== this.playerGeneration) { return; }
+    const cached = this.session.cachedTitleCandidates(title);
+    if (await this.trySourceCandidates(cached, original, generation, requests)) { return; }
+    if (this.disposed || requests.cancelled || generation !== this.playerGeneration) { return; }
     try {
-      const remaining = sources.filter((src: SourceConfig) => !this.triedSourceUrls.has(src.url));
-      if (remaining.length > 0) {
-        const result = await api.search(this.title.trim(), remaining, requests);
-        if (this.disposed || requests?.cancelled || generation !== this.playerGeneration) { return; }
+      if (original.searchResults === null) {
+        const result = await api.search(title, sources, requests);
+        if (this.disposed || requests.cancelled || generation !== this.playerGeneration) { return; }
+        original.searchResults = result.items;
         if (result.failures > 0 && this.replacementFailure === '') { this.replacementFailure = 'lookup'; }
-        if (await this.trySourceCandidates(result.items, generation, requests)) { return; }
       }
+      if (await this.trySourceCandidates(original.searchResults, original, generation, requests)) { return; }
     } catch (e) {
-      if (!this.disposed && !requests?.cancelled && generation === this.playerGeneration && this.replacementFailure === '') {
+      if (!this.disposed && !requests.cancelled && generation === this.playerGeneration && this.replacementFailure === '') {
         this.replacementFailure = 'lookup';
       }
       hilog.warn(0, 'ShiguangCinema', 'source switch search failed');
     }
-    if (!this.disposed && !requests?.cancelled && generation === this.playerGeneration) {
+    if (!this.disposed && !requests.cancelled && generation === this.playerGeneration) {
       this.finishHealFail(this.replacementFailureMessage('其他片源找不到可确认的同一集'));
     }
   }
 
-  private async trySourceCandidates(items: SearchItem[], generation: number, requests?: SearchRequests): Promise<boolean> {
+  private async trySourceCandidates(items: SearchItem[], original: SourceSwitchSnapshot,
+    generation: number, requests: SearchRequests): Promise<boolean> {
     const api = this.session.api;
     if (api === null) { return false; }
+    const title = this.title.trim();
     for (const item of items) {
-      if (this.disposed || requests?.cancelled || generation !== this.playerGeneration) { return false; }
-      if (item.name !== this.title.trim() || this.triedSourceUrls.has(item.sourceUrl)) { continue; }
+      if (this.disposed || requests.cancelled || generation !== this.playerGeneration) { return false; }
+      if (item.name !== title || item.vodId === '' || this.triedSourceUrls.has(item.sourceUrl)) { continue; }
       const src = this.findSourceByUrl(item.sourceUrl);
       if (src === null || !src.enabled) { continue; }
-      this.triedSourceUrls.add(item.sourceUrl);
+      const key = JSON.stringify([item.sourceUrl, item.vodId]);
+      if (original.checkedCandidates.has(key)) { continue; }
+      original.checkedCandidates.add(key);
       let detail: Detail;
       try {
         if (this.session.directCms.shouldTryDirect(src)) {
@@ -910,17 +920,16 @@ struct Player {
           detail = await api.detail(item.vodId, src, requests);
         }
       } catch (e) {
-        if (!this.disposed && !requests?.cancelled && generation === this.playerGeneration && this.replacementFailure === '') {
+        if (!this.disposed && !requests.cancelled && generation === this.playerGeneration && this.replacementFailure === '') {
           this.replacementFailure = 'lookup';
         }
         continue;
       }
-      if (this.disposed || requests?.cancelled || generation !== this.playerGeneration) { return false; }
+      if (this.disposed || requests.cancelled || generation !== this.playerGeneration) { return false; }
       const labels = detail.episodeLabels ?? [];
-      const original = this.sourceSwitch;
-      const index = matchEpisodeIndex(original?.index ?? this.episodeIndex, original?.episodes ?? this.episodes,
-        original?.labels ?? this.episodeLabels, detail.episodes, labels);
+      const index = matchEpisodeIndex(original.index, original.episodes, original.labels, detail.episodes, labels);
       if (index < 0 || detail.episodes[index].trim() === '') { continue; }
+      this.triedSourceUrls.add(item.sourceUrl);
       if (this.replacementFailure !== 'seek') { this.replacementFailure = 'play'; }
       this.episodeIndex = index;
       this.episodes = detail.episodes;
@@ -928,7 +937,7 @@ struct Player {
       this.episodeSource.setItems(this.episodes);
       this.sourceUrl = item.sourceUrl;
       this.vodId = item.vodId;
-      this.cover = detail.info.cover !== '' ? detail.info.cover : (original?.cover ?? this.cover);
+      this.cover = detail.info.cover !== '' ? detail.info.cover : original.cover;
       this.usePlainUrl = true;
       this.alternateTried = false;
       this.sameUrlRetried = false;
@@ -939,7 +948,7 @@ struct Player {
       this.replacementNeedsProgress = true;
       this.replacementName = item.sourceName;
       this.replacementResumeMs = this.recoveryPositionMs;
-      requests?.cancel();
+      requests.cancel();
       this.sourceLookup = null;
       this.lookingForSource = false;
       this.setupPlayer();
