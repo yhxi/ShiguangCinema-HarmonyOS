@@ -2086,7 +2086,7 @@ struct Player {
             Text('关闭').fontSize(14).fontColor('#FFFFFF').padding(8)
               .onClick(() => { this.showEpisodes = false; this.scheduleHide(); })
           }.width('100%')
-          List({ space: 5 }) {
+          List({ space: 5, initialIndex: this.episodeIndex }) {
             LazyForEach(this.episodeSource, (_url: string, index: number) => {
               ListItem() {
                 Text(this.isLive ? `频道 ${index + 1}` : this.episodeTitle(index))
