@@ -306,15 +306,15 @@ struct Live {
       if (uris === undefined || uris.length === 0) {
         return;
       }
-      const file = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      const file: fs.File = await fs.open(uris[0], fs.OpenMode.READ_ONLY);
       try {
-        const stat = fs.statSync(file.fd);
+        const stat: fs.Stat = await fs.stat(file.fd);
         if (stat.size > MAX_IMPORT_BYTES) {
           promptAction.showToast({ message: '文件超过 4MB，请先精简频道列表' });
           return;
         }
         const buffer = new ArrayBuffer(stat.size);
-        fs.readSync(file.fd, buffer);
+        await fs.read(file.fd, buffer);
         const bytes = new Uint8Array(buffer);
         let text = util.TextDecoder.create('utf-8').decodeToString(bytes);
         if (text.includes('\uFFFD')) {
@@ -326,7 +326,7 @@ struct Live {
         }
         await this.applyImport(text);
       } finally {
-        fs.closeSync(file);
+        await fs.close(file);
       }
     } catch (e) {
       promptAction.showToast({ message: `导入失败：${(e as Error).message}` });
