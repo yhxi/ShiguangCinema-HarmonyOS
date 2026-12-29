@@ -1,0 +1,97 @@
+name: HarmonyOS build and release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish new unsigned HAP after tests (source version must be bumped)"
+        type: boolean
+        default: false
+      notes:
+        description: "Release notes (optional)"
+        type: string
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: harmony-release
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Obtain official Huawei SDK (private authorized URL, pinned digest)
+        shell: bash
+        env:
+          HARMONY_SDK_URL: ${{ secrets.HARMONY_SDK_URL }}
+          HARMONY_SDK_SHA256: ${{ vars.HARMONY_SDK_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HARMONY_SDK_URL" || ! "$HARMONY_SDK_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Set HARMONY_SDK_URL and HARMONY_SDK_SHA256 using an authorized official Huawei 26.0.0.865 Linux x64 download. See .github/BUILD.md."
+            exit 1
+          fi
+          [[ "$HARMONY_SDK_URL" == https://* ]]
+          zip="$RUNNER_TEMP/huawei-sdk.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --output "$zip" "$HARMONY_SDK_URL"
+          printf '%s  %s\n' "$HARMONY_SDK_SHA256" "$zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/huawei-sdk"
+          unzip -q "$zip" -d "$RUNNER_TEMP/huawei-sdk"
+          rm -f "$zip"
+          sdk="$RUNNER_TEMP/huawei-sdk/command-line-tools"
+          test -f "$sdk/version.txt"
+          grep -F '26.0.0.865' "$sdk/version.txt"
+          test -f "$sdk/bin/hvigorw"
+          chmod +x "$sdk/bin/hvigorw" "$sdk/bin/ohpm"
+          echo "DEVECO_SDK_HOME=$sdk/sdk" >> "$GITHUB_ENV"
+          echo "DEVECO_NODE_HOME=$sdk/tool/node" >> "$GITHUB_ENV"
+          echo "HARMONY_TOOLS=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          echo "$sdk/tool/node/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y libgl1-mesa-dev
+      - name: Test release safety offline
+        run: python3 -m unittest discover -s .github/scripts -p test_publish.py
+      - name: Run HarmonyOS SDK regressions and package
+        id: build
+        shell: bash
+        run: bash .github/scripts/build-harmony.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: harmony-package
+          path: ci-output/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: harmony-package
+          path: ci-output
+      - name: Test release safety offline
+        run: python3 -m unittest discover -s .github/scripts -p test_publish.py
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: python3 .github/scripts/publish.py
